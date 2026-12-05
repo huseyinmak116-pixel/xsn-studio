@@ -1,0 +1,677 @@
+package com.xsn.studio
+
+import android.content.Intent
+import android.media.projection.MediaProjectionManager
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.OverlayEffect
+import androidx.media3.effect.TextureOverlay
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.transformer.Composition
+import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
+import androidx.media3.transformer.Effects
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.Transformer
+import androidx.media3.ui.PlayerView
+import com.google.common.collect.ImmutableList
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+val Red = Color(0xFFE53935)
+
+val Panel = Color(0xFF1A1A1A)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(s: Bundle?) {
+        super.onCreate(s)
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme(primary = Red, background = Color.Black, surface = Panel, onPrimary = Color.White)) {
+                Surface(Modifier.fillMaxSize(), color = Color.Black) { Studio() }
+            }
+        }
+    }
+}
+
+@OptIn(UnstableApi::class, ExperimentalMaterial3Api::class)
+@Composable
+fun Studio() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val clips = remember { mutableStateListOf<Clip>() }
+    var sel by remember { mutableIntStateOf(0) }
+    var ver by remember { mutableIntStateOf(0) }
+    var busy by remember { mutableStateOf(false) }
+    var prog by remember { mutableFloatStateOf(0f) }
+    var msg by remember { mutableStateOf("Video ekleyerek başla") }
+    val exo = remember { ExoPlayer.Builder(ctx).build() }
+    DisposableEffect(Unit) { onDispose { exo.release() } }
+
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
+        uris.forEach { u ->
+            val d = durOf(ctx, u)
+            if (d > 0) clips.add(Clip(u, d, 0, d))
+        }
+        if (uris.isNotEmpty()) { sel = clips.size - 1; ver++; msg = "${clips.size} klip" }
+    }
+    val cur = clips.getOrNull(sel)
+    var rec by remember { mutableStateOf(false) }
+    var aspect by remember { mutableStateOf<Float?>(null) }
+    var prompt by remember { mutableStateOf("") }
+    val prefs = remember { ctx.getSharedPreferences("xsn", 0) }
+    val keys = remember { mutableStateListOf<String>().apply { PROVS.indices.forEach { add(prefs.getString("key$it", if (it == 0) prefs.getString("key", "") else "") ?: "") } } }
+    val models = remember { mutableStateListOf<String>().apply { PROVS.indices.forEach { add(prefs.getString("model$it", PROVS[it].model) ?: PROVS[it].model) } } }
+    var pi by remember { mutableIntStateOf(0) }
+    var filter by remember { mutableIntStateOf(0) }
+    var motion by remember { mutableIntStateOf(0) }
+    var texts by remember { mutableStateOf<List<TextItem>>(emptyList()) }
+    var customUrl by remember { mutableStateOf(prefs.getString("curl", "") ?: "") }
+    var tText by remember { mutableStateOf("") }
+    var tStart by remember { mutableStateOf("0") }
+    var tDur by remember { mutableStateOf("1.5") }
+    var tStyle by remember { mutableIntStateOf(0) }
+    val styles = listOf("pop", "shake", "type", "slide", "sub")
+    var showKey by remember { mutableStateOf(false) }
+    var aiBusy by remember { mutableStateOf(false) }
+    val screen = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        if (r.resultCode == android.app.Activity.RESULT_OK && r.data != null) {
+            ctx.startForegroundService(Intent(ctx, RecService::class.java).putExtra("code", r.resultCode).putExtra("data", r.data))
+            rec = true
+            msg = "Kayıt başladı. Oyuna geç. Durdurmak için bildirimdeki Durdur'a bas veya buraya dön."
+        }
+    }
+
+    LaunchedEffect(sel, ver, clips.size) {
+        val c = clips.getOrNull(sel)
+        if (c == null) exo.clearMediaItems() else { exo.setMediaItem(itemOf(c)); exo.prepare() }
+    }
+
+    fun export() {
+        if (clips.isEmpty() || busy) return
+        busy = true; prog = 0f; msg = "Dışa aktarılıyor..."
+        val out = File(ctx.cacheDir, "out.mp4").also { it.delete() }
+        val va = vidAspect(ctx, clips[0].uri)
+        val seq = EditedMediaItemSequence(clips.map { c ->
+            EditedMediaItem.Builder(itemOf(c)).setEffects(Effects(listOf(), fxFor(filter, motion, va, c.end - c.start, aspect))).build()
+        })
+        val t = Transformer.Builder(ctx).addListener(object : Transformer.Listener {
+            override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                scope.launch(Dispatchers.IO) {
+                    val ok = saveToGallery(ctx, out)
+                    withContext(Dispatchers.Main) {
+                        busy = false
+                        msg = if (ok) "Kaydedildi: Movies/XSN STUDIO" else "Galeriye kaydetme hatası"
+                    }
+                }
+            }
+            override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
+                busy = false; msg = "Hata: ${exportException.errorCodeName}"
+            }
+        }).build()
+        val cb = Composition.Builder(listOf(seq))
+        if (texts.isNotEmpty()) cb.setEffects(Effects(listOf(), listOf(OverlayEffect(ImmutableList.of<TextureOverlay>(AnimText(texts))))))
+        t.start(cb.build(), out.path)
+        scope.launch {
+            val h = ProgressHolder()
+            while (busy) { t.getProgress(h); prog = h.progress / 100f; delay(300) }
+        }
+    }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("XSN STUDIO", color = Red, style = MaterialTheme.typography.headlineSmall)
+        AndroidView(
+            factory = { PlayerView(it).apply { player = exo } },
+            modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)
+        )
+        if (cur != null) {
+            Text("Kırp: ${fmt(cur.start)} – ${fmt(cur.end)}  (${fmt(cur.end - cur.start)})", color = Color.White)
+            RangeSlider(
+                value = cur.start.toFloat()..cur.end.toFloat(),
+                valueRange = 0f..cur.dur.toFloat(),
+                onValueChange = { r ->
+                    if (r.endInclusive - r.start > 500f) clips[sel] = cur.copy(start = r.start.toLong(), end = r.endInclusive.toLong())
+                },
+                onValueChangeFinished = { ver++ }
+            )
+        }
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            itemsIndexed(clips) { i, c ->
+                FilterChip(selected = i == sel, onClick = { sel = i },
+                    label = { Text("Klip ${i + 1} · ${fmt(c.end - c.start)}") })
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }, enabled = !busy) { Text("Klip Ekle") }
+            OutlinedButton(onClick = { if (cur != null) { clips.removeAt(sel); sel = (sel - 1).coerceAtLeast(0); ver++ } }, enabled = !busy && cur != null) { Text("Sil") }
+            Button(onClick = { export() }, enabled = !busy && clips.isNotEmpty()) { Text("Dışa Aktar") }
+        }
+        Button(onClick = {
+            if (!rec) screen.launch(ctx.getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent())
+            else {
+                ctx.startService(Intent(ctx, RecService::class.java).setAction("STOP"))
+                rec = false
+                msg = "Kayıt durdu. Birkaç saniye sonra Movies/XSN STUDIO klasöründe olur, Klip Ekle ile seç."
+            }
+        }, enabled = !busy) { Text(if (rec) "Kaydı Durdur" else "Ekran Kaydı Başlat") }
+        Text("Efekt", color = Color.White)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            itemsIndexed(listOf("Normal", "Turkuaz", "Sıcak", "S-B", "Soğuk", "Retro", "Kontrast", "Parlak", "Negatif", "Soluk")) { i, n ->
+                FilterChip(selected = filter == i, onClick = { filter = i }, label = { Text(n) })
+            }
+        }
+        Text("Hareket", color = Color.White)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            itemsIndexed(listOf("Yok", "Kesim vuruşu", "Nabız", "Sallan", "Dönme", "Yavaş zoom")) { i, n ->
+                FilterChip(selected = motion == i, onClick = { motion = i }, label = { Text(n) })
+            }
+        }
+        Text("Yazı animasyonu", color = Color.White)
+        texts.forEachIndexed { i, x ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("${x.t} · ${"%.1f".format(x.start / 1000.0)}sn · ${x.style}", color = Color.White, modifier = Modifier.weight(1f))
+                TextButton(onClick = { texts = texts.filterIndexed { j, _ -> j != i } }) { Text("Sil") }
+            }
+        }
+        OutlinedTextField(value = tText, onValueChange = { tText = it }, label = { Text("Yazı (kısa, örn: RUN)") }, modifier = Modifier.fillMaxWidth())
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(value = tStart, onValueChange = { tStart = it }, label = { Text("Başlangıç sn") }, modifier = Modifier.weight(1f))
+            OutlinedTextField(value = tDur, onValueChange = { tDur = it }, label = { Text("Süre sn") }, modifier = Modifier.weight(1f))
+        }
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            itemsIndexed(styles) { i, n -> FilterChip(selected = tStyle == i, onClick = { tStyle = i }, label = { Text(n) }) }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = {
+                val st = ((tStart.replace(',', '.').toDoubleOrNull() ?: 0.0) * 1000).toLong().coerceAtLeast(0)
+                val du = ((tDur.replace(',', '.').toDoubleOrNull() ?: 1.5) * 1000).toLong().coerceIn(300, 6000)
+                if (tText.isNotBlank()) {
+                    texts = texts + TextItem(tText.trim().take(40), st, du, styles[tStyle])
+                    tText = ""; msg = "Yazı eklendi (${texts.size})"
+                }
+            }) { Text("Yazıyı Ekle") }
+            OutlinedButton(onClick = {
+                texts = listOf(
+                    TextItem("YOU ARE A", 500, 1200, "pop"), TextItem("AND YOU ARE", 2000, 1200, "slide"),
+                    TextItem("MURDERER", 3500, 1500, "shake"), TextItem("PLEASE DON'T KILL ME...", 5200, 1800, "sub"),
+                    TextItem("I'LL KILL YOU", 7200, 1500, "pop"), TextItem("RUN", 9000, 1200, "shake")
+                )
+                msg = "MM2 şablonu eklendi"
+            }) { Text("MM2 şablonu") }
+        }
+        OutlinedTextField(value = prompt, onValueChange = { prompt = it }, modifier = Modifier.fillMaxWidth(), label = { Text("AI'a ne yapacağını yaz") })
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = {
+                if (keys.all { it.isBlank() }) { showKey = true; msg = "Önce bir sağlayıcı seçip API anahtarını gir" }
+                else if (clips.isEmpty() || prompt.isBlank()) msg = "Klip ekle ve ne istediğini yaz"
+                else {
+                    aiBusy = true; msg = "AI videoyu izliyor..."
+                    scope.launch {
+                        try {
+                            val order = listOf(pi) + PROVS.indices.filter { it != pi }
+                            val cfgs = order.filter { keys[it].isNotBlank() }.map { Cfg(PROVS[it], keys[it], models[it], customUrl) }
+                            val p = AiEdit.plan(ctx, prompt, clips.toList(), cfgs)
+                            clips.clear(); clips.addAll(p.clips); sel = 0; ver++; aspect = p.aspect; texts = p.texts; filter = p.filter; motion = p.motion
+                            msg = "AI edit hazır (${p.texts.size} animasyonlu yazı): ${p.summary} Kontrol et, sonra Dışa Aktar."
+                        } catch (e: Exception) { msg = "AI hatası: ${e.message}" }
+                        aiBusy = false
+                    }
+                }
+            }, enabled = !busy && !aiBusy) { Text(if (aiBusy) "AI çalışıyor..." else "AI ile Edit Yap") }
+            TextButton(onClick = { showKey = !showKey }) { Text("API Anahtarı") }
+        }
+        if (showKey) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                itemsIndexed(PROVS) { i, pv ->
+                    FilterChip(selected = i == pi, onClick = { pi = i }, label = { Text(pv.name + if (keys[i].isNotBlank()) " ✓" else "") })
+                }
+            }
+            if (PROVS[pi].url == "CUSTOM") OutlinedTextField(value = customUrl, onValueChange = { customUrl = it.trim(); prefs.edit().putString("curl", customUrl).apply() },
+                label = { Text("API adresi (https://.../v1)") }, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = keys[pi], onValueChange = { keys[pi] = it.trim(); prefs.edit().putString("key$pi", keys[pi]).apply() },
+                visualTransformation = PasswordVisualTransformation(), label = { Text("${PROVS[pi].name} API anahtarı") }, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = models[pi], onValueChange = { models[pi] = it.trim(); prefs.edit().putString("model$pi", models[pi]).apply() },
+                label = { Text("Model adı") }, modifier = Modifier.fillMaxWidth())
+        }
+        if (busy) LinearProgressIndicator(progress = { prog }, modifier = Modifier.fillMaxWidth())
+        Text(msg, color = Color.LightGray)
+    }
+}
+package com.xsn.studio
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Matrix
+import android.graphics.Typeface
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.provider.MediaStore
+import android.text.SpannableString
+import android.text.style.AbsoluteSizeSpan
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.media3.common.Effect
+import androidx.media3.common.MediaItem
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.Brightness
+import androidx.media3.effect.Contrast
+import androidx.media3.effect.HslAdjustment
+import androidx.media3.effect.MatrixTransformation
+import androidx.media3.effect.OverlaySettings
+import androidx.media3.effect.Presentation
+import androidx.media3.effect.RgbAdjustment
+import androidx.media3.effect.RgbFilter
+import androidx.media3.effect.TextOverlay
+import java.io.File
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.pow
+import kotlin.math.sin
+
+data class Clip(val uri: Uri, val dur: Long, val start: Long, val end: Long)
+
+fun fmt(ms: Long) = "%d:%02d".format(ms / 60000, ms / 1000 % 60)
+
+fun durOf(c: Context, u: Uri): Long {
+    val r = MediaMetadataRetriever()
+    return try {
+        r.setDataSource(c, u)
+        r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L
+    } catch (e: Exception) { 0L } finally { r.release() }
+}
+
+fun itemOf(c: Clip): MediaItem = MediaItem.Builder().setUri(c.uri)
+    .setClippingConfiguration(
+        MediaItem.ClippingConfiguration.Builder().setStartPositionMs(c.start).setEndPositionMs(c.end).build()
+    ).build()
+
+fun saveToGallery(c: Context, f: File): Boolean = try {
+    val v = ContentValues().apply {
+        put(MediaStore.Video.Media.DISPLAY_NAME, "XSN_${System.currentTimeMillis()}.mp4")
+        put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+        put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/XSN STUDIO")
+    }
+    val u = c.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v)!!
+    c.contentResolver.openOutputStream(u)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
+    true
+} catch (e: Exception) { false }
+
+fun backEase(x: Float): Float {
+    val c1 = 1.70158f
+    val c3 = c1 + 1f
+    return 1f + c3 * (x - 1f).pow(3) + c1 * (x - 1f).pow(2)
+}
+
+@OptIn(UnstableApi::class)
+class AnimText(private val items: List<TextItem>) : TextOverlay() {
+    private fun cur(us: Long): TextItem? {
+        val ms = us / 1000
+        return items.firstOrNull { ms >= it.start && ms < it.start + it.dur }
+    }
+
+    override fun getText(presentationTimeUs: Long): SpannableString {
+        val x = cur(presentationTimeUs) ?: return SpannableString(" ")
+        var s = x.t.uppercase()
+        if (x.style == "type") {
+            val p = ((presentationTimeUs / 1000 - x.start) / (x.dur * 0.6)).coerceIn(0.0, 1.0)
+            s = s.take(maxOf(1, (s.length * p).toInt()))
+        }
+        val big = x.style != "sub"
+        val sp = SpannableString(s)
+        sp.setSpan(ForegroundColorSpan(if (big) 0xFFFF1744.toInt() else 0xFFFFFFFF.toInt()), 0, s.length, 0)
+        sp.setSpan(AbsoluteSizeSpan(if (big) 120 else 56), 0, s.length, 0)
+        sp.setSpan(StyleSpan(Typeface.BOLD), 0, s.length, 0)
+        return sp
+    }
+
+    override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
+        val x = cur(presentationTimeUs) ?: return OverlaySettings.Builder().setAlphaScale(0f).build()
+        val ms = presentationTimeUs / 1000
+        val p = ((ms - x.start).toFloat() / x.dur).coerceIn(0f, 1f)
+        val inP = ((ms - x.start) / 250f).coerceIn(0f, 1f)
+        val outA = ((x.start + x.dur - ms) / 150f).coerceIn(0f, 1f)
+        val b = OverlaySettings.Builder().setAlphaScale(outA)
+        when (x.style) {
+            "shake" -> {
+                val t = ms / 40f
+                b.setScale(1f + 0.05f * sin(t), 1f + 0.05f * sin(t))
+                b.setBackgroundFrameAnchor(0.03f * sin(t * 1.7f), 0.03f * cos(t * 1.3f))
+            }
+            "slide" -> {
+                val e = 1f - (1f - inP) * (1f - inP)
+                b.setBackgroundFrameAnchor(-1.4f * (1f - e), 0f)
+            }
+            "sub" -> b.setBackgroundFrameAnchor(0f, -0.75f)
+            "type" -> b.setScale(1f, 1f)
+            else -> {
+                val sc = 0.3f + 0.7f * backEase(inP) + 0.08f * p
+                b.setScale(sc, sc)
+            }
+        }
+        return b.build()
+    }
+}
+
+fun vidAspect(c: Context, u: Uri): Float {
+    val r = MediaMetadataRetriever()
+    return try {
+        r.setDataSource(c, u)
+        var w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toFloat() ?: 1f
+        var h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toFloat() ?: 1f
+        val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        if (rot == 90 || rot == 270) { val t = w; w = h; h = t }
+        if (h > 0f) w / h else 1f
+    } catch (e: Exception) { 1f } finally { r.release() }
+}
+
+@OptIn(UnstableApi::class)
+fun fxFor(filter: Int, motion: Int, va: Float, durMs: Long, aspect: Float?): List<Effect> {
+    val l = ArrayList<Effect>()
+    if (motion > 0) l.add(MatrixTransformation { us ->
+        val t = us / 1_000_000f
+        val m = Matrix()
+        when (motion) {
+            1 -> { val k = (1f - t / 0.3f).coerceIn(0f, 1f); val sc = 1f + 0.25f * k * k; m.postScale(sc, sc) }
+            2 -> { val sc = 1f + 0.10f * abs(sin(t * 9.42f)); m.postScale(sc, sc) }
+            3 -> { m.postScale(1.1f, 1.1f); m.postTranslate(0.04f * sin(t * 37f), 0.04f * cos(t * 29f)) }
+            4 -> { m.postScale(1.15f, 1.15f); m.postScale(va, 1f); m.postRotate(5f * sin(t * 3f)); m.postScale(1f / va, 1f) }
+            5 -> { val k = (t * 1000f / maxOf(durMs, 1L)).coerceIn(0f, 1f); val sc = 1f + 0.2f * k; m.postScale(sc, sc) }
+        }
+        m
+    })
+    when (filter) {
+        1 -> l.add(RgbAdjustment.Builder().setRedScale(0.8f).setGreenScale(1.05f).setBlueScale(1.25f).build())
+        2 -> l.add(RgbAdjustment.Builder().setRedScale(1.2f).setGreenScale(1.0f).setBlueScale(0.8f).build())
+        3 -> l.add(HslAdjustment.Builder().adjustSaturation(-100f).build())
+        4 -> l.add(RgbAdjustment.Builder().setRedScale(0.9f).setGreenScale(0.85f).setBlueScale(1.3f).build())
+        5 -> { l.add(HslAdjustment.Builder().adjustSaturation(-35f).build()); l.add(RgbAdjustment.Builder().setRedScale(1.15f).setGreenScale(1.05f).setBlueScale(0.8f).build()) }
+        6 -> { l.add(Contrast(0.35f)); l.add(HslAdjustment.Builder().adjustSaturation(20f).build()) }
+        7 -> { l.add(Brightness(0.15f)); l.add(Contrast(0.1f)) }
+        8 -> l.add(RgbFilter.createInvertedFilter())
+        9 -> { l.add(HslAdjustment.Builder().adjustSaturation(-50f).build()); l.add(Brightness(0.08f)) }
+    }
+    aspect?.let { a -> l.add(Presentation.createForAspectRatio(a, Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP)) }
+    return l
+}
+package com.xsn.studio
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.util.Base64
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+class Prov(val name: String, val url: String, val model: String, val maxImg: Int)
+
+class Cfg(val p: Prov, val key: String, val model: String, val url: String)
+
+class TextItem(val t: String, val start: Long, val dur: Long, val style: String)
+
+val PROVS = listOf(
+    Prov("Gemini", "", "gemini-flash-latest", 24),
+    Prov("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "google/gemma-3-27b-it:free", 8),
+    Prov("Groq", "https://api.groq.com/openai/v1/chat/completions", "meta-llama/llama-4-scout-17b-16e-instruct", 5),
+    Prov("Mistral", "https://api.mistral.ai/v1/chat/completions", "pixtral-12b-2409", 8),
+    Prov("Cerebras", "https://api.cerebras.ai/v1/chat/completions", "llama-3.3-70b", 0),
+    Prov("NVIDIA", "https://integrate.api.nvidia.com/v1/chat/completions", "meta/llama-3.3-70b-instruct", 0),
+    Prov("Özel", "CUSTOM", "model-adi", 0)
+)
+
+const val SYS = "Sen profesyonel bir TikTok/Shorts video editörüsün. Kullanıcının isteğine göre klipleri kesip sıralar, hareketli yazılar ve efekt seçersin. " +
+    "Her klibin süresi ve (varsa) belirli saniyelerden kareler verilecek. Sadece gördüğün karelere ve süreye göre karar ver; emin olmadığını summary içinde dürüstçe söyle. " +
+    "SADECE şu JSON'u döndür: {\"segments\":[{\"clip\":0,\"start\":1.5,\"end\":6.0}],\"aspect\":\"9:16\",\"filter\":\"turkuaz\",\"motion\":\"vurus\"," +
+    "\"texts\":[{\"t\":\"YOU ARE A\",\"start\":0.5,\"dur\":1.2,\"style\":\"pop\"}],\"summary\":\"kısa Türkçe açıklama\"}. " +
+    "clip sıfırdan başlayan klip numarasıdır; segments saniye cinsindendir ve klip süresini aşamaz. " +
+    "texts içindeki start ve dur, kesimlerden sonra oluşan NİHAİ videonun saniyesidir. Yazılar en fazla 3 kelime olsun. style: pop, shake, type, slide veya sub (alt yazı). " +
+    "Hikaye anlatan edit'lerde yazıları sırayla ve ritimli ver. aspect: 9:16, 16:9, 1:1 veya null. " +
+    "filter: none, turkuaz, sicak, sb, soguk, retro, kontrast, parlak, negatif veya soluk. " +
+    "motion: none, vurus (her kesimde zoom), nabiz, sallan, donme veya zoom (yavaş yakınlaşma)."
+
+object AiEdit {
+    class Plan(val clips: List<Clip>, val aspect: Float?, val summary: String, val texts: List<TextItem>, val filter: Int, val motion: Int)
+
+    private fun frames(ctx: Context, u: Uri, dur: Long, n: Int): List<Pair<Int, String>> {
+        val r = MediaMetadataRetriever()
+        val out = ArrayList<Pair<Int, String>>()
+        try {
+            r.setDataSource(ctx, u)
+            for (i in 0 until n) {
+                val t = dur * i / n + dur / (2 * n)
+                val b = r.getFrameAtTime(t * 1000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: continue
+                val s = Bitmap.createScaledBitmap(b, 320, (320f * b.height / b.width).toInt().coerceAtLeast(1), true)
+                val bo = ByteArrayOutputStream()
+                s.compress(Bitmap.CompressFormat.JPEG, 60, bo)
+                out.add((t / 1000).toInt() to Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP))
+            }
+        } catch (e: Exception) {
+        } finally { r.release() }
+        return out
+    }
+
+    private fun post(url: String, headers: Map<String, String>, body: String): String {
+        var last = ""
+        repeat(3) {
+            val c = URL(url).openConnection() as HttpURLConnection
+            c.requestMethod = "POST"; c.doOutput = true
+            c.connectTimeout = 30000; c.readTimeout = 90000
+            c.setRequestProperty("Content-Type", "application/json")
+            headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
+            c.outputStream.use { it.write(body.toByteArray()) }
+            val code = c.responseCode
+            val text = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.readText() ?: ""
+            if (code in 200..299) return text
+            val detail = try { JSONObject(text).optJSONObject("error")?.optString("message") ?: "" } catch (e: Exception) { "" }
+            last = "Hata $code ${detail.take(150)}"
+            if (code != 503 && code != 500) throw Exception(last)
+            Thread.sleep(3000)
+        }
+        throw Exception(last)
+    }
+
+    private fun ask(c: Cfg, prompt: String, durs: List<Long>, fr: List<List<Pair<Int, String>>>): String {
+        val per = c.p.maxImg / fr.size
+        val pick = fr.map { l -> if (per <= 0) emptyList() else if (l.size <= per) l else List(per) { l[it * l.size / per] } }
+        val endpoint = if (c.p.url == "CUSTOM") c.url.trim().let { if (it.endsWith("/chat/completions")) it else it.trimEnd('/') + "/chat/completions" } else c.p.url
+        if (c.p.url.isEmpty()) {
+            val parts = JSONArray().put(JSONObject().put("text", "İstek: $prompt"))
+            pick.forEachIndexed { i, l ->
+                parts.put(JSONObject().put("text", "Klip $i, süre ${durs[i] / 1000.0} sn. Kareler:"))
+                for ((sec, b) in l) {
+                    parts.put(JSONObject().put("text", "${sec}. saniye:"))
+                    parts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", b)))
+                }
+            }
+            val body = JSONObject()
+                .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", SYS))))
+                .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+                .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+            val r = JSONObject(post("https://generativelanguage.googleapis.com/v1beta/models/${c.model}:generateContent?key=${c.key}", emptyMap(), body.toString()))
+            val p = r.getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
+            return (0 until p.length()).joinToString("") { p.getJSONObject(it).optString("text") }
+        }
+        val content = JSONArray().put(JSONObject().put("type", "text").put("text", "İstek: $prompt"))
+        pick.forEachIndexed { i, l ->
+            content.put(JSONObject().put("type", "text").put("text", "Klip $i, süre ${durs[i] / 1000.0} sn. Kareler:"))
+            for ((sec, b) in l) {
+                content.put(JSONObject().put("type", "text").put("text", "${sec}. saniye:"))
+                content.put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$b")))
+            }
+        }
+        val body = JSONObject().put("model", c.model).put("messages", JSONArray()
+            .put(JSONObject().put("role", "system").put("content", SYS))
+            .put(JSONObject().put("role", "user").put("content", content)))
+        val r = JSONObject(post(endpoint, mapOf("Authorization" to "Bearer ${c.key}"), body.toString()))
+        return r.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+    }
+
+    private fun json(t: String): JSONObject {
+        val a = t.indexOf('{'); val b = t.lastIndexOf('}')
+        if (a < 0 || b <= a) throw Exception("AI cevabı anlaşılamadı")
+        return JSONObject(t.substring(a, b + 1))
+    }
+
+    suspend fun plan(ctx: Context, prompt: String, clips: List<Clip>, cfgs: List<Cfg>): Plan = withContext(Dispatchers.IO) {
+        val srcs = clips.map { it.uri }.distinct()
+        val durs = srcs.map { durOf(ctx, it) }
+        val per = (24 / srcs.size).coerceIn(4, 16)
+        val fr = srcs.mapIndexed { i, u -> frames(ctx, u, durs[i], minOf(per, (durs[i] / 1500).toInt().coerceAtLeast(2))) }
+        var err = "API anahtarı yok"
+        var res: JSONObject? = null
+        var used = ""
+        for (c in cfgs) {
+            try { res = json(ask(c, prompt, durs, fr)); used = c.p.name; break }
+            catch (e: Exception) { err = "${c.p.name}: ${e.message}" }
+        }
+        val j = res ?: throw Exception(err)
+        val segs = j.getJSONArray("segments")
+        val out = ArrayList<Clip>()
+        for (k in 0 until segs.length()) {
+            val s = segs.getJSONObject(k)
+            val ci = s.getInt("clip")
+            if (ci !in srcs.indices) continue
+            val d = durs[ci]
+            val a = (s.getDouble("start") * 1000).toLong().coerceIn(0, d)
+            val b = (s.getDouble("end") * 1000).toLong().coerceIn(0, d)
+            if (b - a >= 500) out.add(Clip(srcs[ci], d, a, b))
+        }
+        if (out.isEmpty()) throw Exception("AI geçerli bir kesim üretmedi, isteği değiştirip tekrar dene.")
+        val ratio = when (j.optString("aspect", "")) { "9:16" -> 9f / 16f; "16:9" -> 16f / 9f; "1:1" -> 1f; else -> null }
+        val total = out.sumOf { it.end - it.start }
+        val tl = ArrayList<TextItem>()
+        j.optJSONArray("texts")?.let { arr ->
+            for (k in 0 until arr.length()) {
+                val o = arr.optJSONObject(k) ?: continue
+                val tx = o.optString("t", "").trim()
+                if (tx.isEmpty()) continue
+                val st = (o.optDouble("start", 0.0) * 1000).toLong().coerceIn(0, total)
+                val du = (o.optDouble("dur", 1.0) * 1000).toLong().coerceIn(300, 4000)
+                tl.add(TextItem(tx.take(40), st, du, o.optString("style", "pop")))
+            }
+        }
+        val flt = when (j.optString("filter", "")) { "turkuaz" -> 1; "sicak" -> 2; "sb" -> 3; "soguk" -> 4; "retro" -> 5; "kontrast" -> 6; "parlak" -> 7; "negatif" -> 8; "soluk" -> 9; else -> 0 }
+        val mo = when (j.optString("motion", "")) { "vurus" -> 1; "nabiz" -> 2; "sallan" -> 3; "donme" -> 4; "zoom" -> 5; else -> if (j.optBoolean("punch", false)) 1 else 0 }
+        Plan(out, ratio, "[$used] " + j.optString("summary", ""), tl, flt, mo)
+    }
+}
+package com.xsn.studio
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.MediaRecorder
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.IBinder
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import java.io.File
+
+class RecService : Service() {
+    private var mr: MediaRecorder? = null
+    private var proj: MediaProjection? = null
+    private var vd: VirtualDisplay? = null
+    private var file: File? = null
+    private var stopped = true
+
+    override fun onBind(i: Intent?): IBinder? = null
+
+    @Suppress("DEPRECATION")
+    override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+        if (i?.action == "STOP") { stopRec(); return START_NOT_STICKY }
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("rec", "Kayıt", NotificationManager.IMPORTANCE_LOW))
+        val stopPi = PendingIntent.getService(this, 0, Intent(this, RecService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
+        val act = Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause), "Durdur", stopPi).build()
+        val n = Notification.Builder(this, "rec").setContentTitle("XSN STUDIO ekranı kaydediyor")
+            .setSmallIcon(android.R.drawable.ic_media_play).addAction(act).build()
+        startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        try {
+            val code = i!!.getIntExtra("code", 0)
+            val data = i.getParcelableExtra<Intent>("data")!!
+            proj = getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, data)
+            proj!!.registerCallback(object : MediaProjection.Callback() { override fun onStop() { stopRec() } }, null)
+            val dm = resources.displayMetrics
+            val s = minOf(1f, 1080f / dm.widthPixels)
+            val w = (dm.widthPixels * s).toInt() / 2 * 2
+            val h = (dm.heightPixels * s).toInt() / 2 * 2
+            file = File(cacheDir, "rec.mp4").also { it.delete() }
+            mr = (if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else MediaRecorder()).apply {
+                setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                setVideoSize(w, h)
+                setVideoFrameRate(30)
+                setVideoEncodingBitRate(8_000_000)
+                setOutputFile(file!!.path)
+                prepare()
+            }
+            vd = proj!!.createVirtualDisplay("xsn", w, h, dm.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, mr!!.surface, null, null)
+            mr!!.start()
+            stopped = false
+        } catch (e: Exception) {
+            stopped = false
+            stopRec()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun stopRec() {
+        if (stopped) { stopSelf(); return }
+        stopped = true
+        try { mr?.stop() } catch (e: Exception) {}
+        try { mr?.release() } catch (e: Exception) {}
+        try { vd?.release() } catch (e: Exception) {}
+        try { proj?.stop() } catch (e: Exception) {}
+        val f = file
+        val ctx = applicationContext
+        if (f != null && f.exists() && f.length() > 0) Thread { saveToGallery(ctx, f) }.start()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+}
